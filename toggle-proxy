@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+set -eu
+export LC_ALL=C.UTF-8
+proxy=org.gnome.system.proxy
+
+fail() {
+    printf '%s\n' "$1" >&2
+    notify-send '网络切换失败' "$1" || :
+    exit 1
+}
+
+exec 9>"${XDG_RUNTIME_DIR:?}/toggle-proxy.lock"
+flock -n 9 || exit 0
+
+show_target() {
+    gdbus emit --session --object-path /local/ProxyIndicator \
+        --signal local.ProxyIndicator.Target "$1" || :
+}
+
+read_vpn() {
+    local connections line
+    connections=$(nmcli -t -f NAME,TYPE,STATE connection show --active) ||
+        fail '无法读取系统网络状态。'
+    vpn=
+    while IFS= read -r line; do
+        [[ $line =~ ^ProtonVPN\ (.*):(wireguard|vpn|tun):([a-z]+)$ ]] || continue
+        [[ ${BASH_REMATCH[3]} == activated && -z $vpn ]] ||
+            fail 'Proton VPN 状态不稳定，请稍后重试。'
+        vpn=${BASH_REMATCH[1]}
+    done <<< "$connections"
+}
+
+set_mode() {
+    gsettings set "$proxy" mode "$1" &&
+        [[ $(gsettings get "$proxy" mode) == "'$1'" ]] ||
+        fail '无法更改系统代理模式。'
+}
+
+clash() {
+    timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/7897' 2>/dev/null ||
+        fail '本地 7897 端口不可用，请先启动 Clash。'
+    local protocol
+    for protocol in http https socks; do
+        gsettings set "$proxy.$protocol" host 127.0.0.1 &&
+            gsettings set "$proxy.$protocol" port 7897 ||
+            fail '无法设置 Clash 代理地址。'
+    done
+    set_mode manual
+}
+
+disconnect() {
+    [[ -n $vpn ]] || return 0
+    # Proton can exit nonzero after disconnecting. Verify the actual connection.
+    timeout -k 5 40 protonvpn disconnect </dev/null || printf 'Proton disconnect exit: %s\n' "$?" >&2
+    read_vpn
+    [[ -z $vpn ]] || fail 'Proton VPN 仍处于连接状态。'
+}
+
+connect() {
+    local country result
+    if [[ $vpn == SG#* ]]; then
+        set_mode none
+        return
+    fi
+    for country in SG VN JP; do
+        if [[ $country != SG ]]; then show_target "$country"; fi
+        if result=$(timeout -k 5 45 protonvpn connect --country "$country" </dev/null 2>&1); then
+            read_vpn
+            [[ $vpn == "$country"#* ]] ||
+                fail '无法确认目标 VPN 已连接，系统代理未更改。'
+            set_mode none
+            return
+        fi
+        case "$result" in
+            *'Authentication required'*|*'Please sign in'*|*'not signed in'*|*'Authentication failed'*)
+                fail '请在终端运行 protonvpn signin 用户名，登录后再按 Ctrl+Alt+T。' ;;
+            *'2FA Required'*|*'two-factor'*)
+                fail 'Proton VPN 需要额外验证，流量可能已被阻断。请先完成验证。' ;;
+            *'Network connectivity issues detected'*)
+                fail '无法访问 Proton 服务，请检查网络。系统代理未更改。' ;;
+        esac
+        read_vpn
+        [[ -z $vpn ]] || fail "切换失败，当前仍连接 $vpn。系统代理未更改。"
+    done
+    fail '新加坡、越南、日本均未连接成功。系统代理未更改。'
+}
+
+case ${1:-toggle} in
+    clash|vpn|direct)
+        trap 'show_target Done' EXIT
+        case $1 in
+            clash) show_target Clash; read_vpn; clash; disconnect ;;
+            vpn) show_target SG; read_vpn; connect ;;
+            direct) show_target Direct; read_vpn; disconnect; set_mode none ;;
+        esac ;;
+    toggle)
+        if [[ $(gsettings get "$proxy" mode) == "'none'" ]]; then
+            clash
+        else
+            set_mode none
+        fi ;;
+    *) exit 2 ;;
+esac

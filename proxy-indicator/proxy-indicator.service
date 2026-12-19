@@ -1,0 +1,18 @@
+[Unit]
+Description=System Proxy Status Indicator for GNOME Status Bar
+# 确保在图形界面准备好后再启动
+After=graphical-session.target
+Partof=graphical-session.target
+
+[Service]
+Type=simple
+# 改成你脚本的实际绝对路径，例如 /home/makoto/bin/proxy-indicator/ip_indicator.py
+ExecStart=/usr/bin/python3 /home/makoto/bin/proxy-indicator/proxy-indicator.py
+Restart=on-failure
+RestartSec=5
+# 注入图形界面所需的变量
+Environment=PYTHONUNBUFFERED=1
+Environment=DISPLAY=:0
+
+[Install]
+WantedBy=graphical-session.target
